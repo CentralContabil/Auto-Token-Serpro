@@ -1,13 +1,61 @@
 const express = require('express');
 const https = require('https');
-const fs = require('fs');
+const crypto = require('crypto');
 const axios = require('axios');
 require('dotenv').config();
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-app.get('/serpro/token', async (req, res) => {
+// ---------------------------------------------------------------------------
+// Autenticação por API Key
+// Variável no Railway: API_KEYS=central:chave1,maria:chave2
+// O cliente envia o header:  x-api-key: <chave>
+// ---------------------------------------------------------------------------
+function carregarChaves() {
+  return (process.env.API_KEYS || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((item) => {
+      const idx = item.indexOf(':');
+      return idx === -1
+        ? { nome: 'sem-nome', chave: item }
+        : { nome: item.slice(0, idx).trim(), chave: item.slice(idx + 1).trim() };
+    })
+    .filter((c) => c.chave);
+}
+
+const CHAVES = carregarChaves();
+
+if (CHAVES.length === 0) {
+  console.warn('ATENÇÃO: API_KEYS não configurada — todas as requisições serão bloqueadas.');
+}
+
+function compararSeguro(a, b) {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+function autenticar(req, res, next) {
+  const recebida = (req.get('x-api-key') || '').trim();
+  const cliente = recebida && CHAVES.find((c) => compararSeguro(recebida, c.chave));
+
+  if (!cliente) {
+    console.warn(`Acesso negado em ${req.path} — IP ${req.ip}`);
+    return res.status(401).json({ error: 'Não autorizado' });
+  }
+
+  req.cliente = cliente.nome;
+  next();
+}
+
+// Health check público (não expõe nada sensível)
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
+
+// Rota protegida
+app.get('/serpro/token', autenticar, async (req, res) => {
   try {
     const certBase64 = process.env.CERTIFICADO_P12_BASE64;
     const certPassword = process.env.CERT_PASSWORD;
@@ -39,6 +87,7 @@ app.get('/serpro/token', async (req, res) => {
       { headers, httpsAgent }
     );
 
+    console.log(`Token emitido para: ${req.cliente}`);
     return res.json(response.data);
 
   } catch (error) {
@@ -48,5 +97,5 @@ app.get('/serpro/token', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Servidor rodando na porta ${PORT}`);
+  console.log(`Servidor rodando na porta ${PORT} — ${CHAVES.length} chave(s) carregada(s)`);
 });
